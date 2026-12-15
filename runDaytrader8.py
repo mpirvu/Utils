@@ -11,6 +11,7 @@ import re # for regular expressions
 import shlex, subprocess
 import statistics
 import sys # for number of arguments
+import threading # for the RSS sampling thread
 import time # for sleep
 from collections import deque
 
@@ -46,6 +47,8 @@ collectPerfProfileForJVM = False  # Collect perf profile for the entire JVM
 perfProfileOutput = "/tmp/perf.data"
 perfCmd= f"perf record -e cycles -c 200000"
 perfDuration = 180 # seconds
+collectRssCurve = True # Sample the RSS of the JVM every second, starting when load is first applied until just before the final readout
+rssCurveFile = "/tmp/rss_curve_run{run}.txt" # {run} is replaced by the run number; one line per sample: <seconds since start> <RSS in MB>
 
 
 ############### SCC configuration ###########################
@@ -326,6 +329,42 @@ def getRss(pid):
         return [0, 0]  # invalid format
     peakRss = float(tokens[1]) * _scale[tokens[2]] / 1048576.0 # convert value to bytes and then to MB
     return [rss, peakRss]
+
+
+# Reads the RSS (in MB) of a process with the ps command. Returns nan if the process cannot be queried.
+def getRssFromPs(pid):
+    cmd = f"ps -o rss= -p {pid}"
+    try:
+        output = subprocess.check_output(shlex.split(cmd), universal_newlines=True, stderr=subprocess.DEVNULL)
+        return float(output.strip()) / 1024.0 # ps reports KB
+    except (subprocess.CalledProcessError, ValueError):
+        return math.nan
+
+
+# Background thread that samples the RSS of a process once per second and writes it to a file
+class RssSampler(threading.Thread):
+    def __init__(self, pid, outputFile):
+        super().__init__(daemon=True)
+        self.pid = pid
+        self.outputFile = outputFile
+        self.stopEvent = threading.Event()
+
+    def run(self):
+        startTime = time.monotonic()
+        nextSample = startTime
+        with open(self.outputFile, "w") as f:
+            while not self.stopEvent.is_set():
+                rss = getRssFromPs(self.pid)
+                if math.isnan(rss): # process is gone
+                    break
+                f.write(f"{time.monotonic() - startTime:.0f} {rss:.1f}\n")
+                f.flush()
+                nextSample += 1.0
+                self.stopEvent.wait(max(0.0, nextSample - time.monotonic()))
+
+    def stop(self):
+        self.stopEvent.set()
+        self.join()
 
 
 def collectJavacore(javaPID):
@@ -677,11 +716,13 @@ def stopJMeter():
     output = subprocess.check_output(shlex.split(cmd), universal_newlines=True)
 
 
-def runPhase(duration, numClients):
+def runPhase(duration, numClients, onLoadApplied=None):
     logging.debug("Sleeping for {n} sec before applying load".format(n=delayBetweenRepetitions))
     time.sleep(delayBetweenRepetitions)
 
     applyLoad(duration, numClients)
+    if onLoadApplied:
+        onLoadApplied()
 
     # Wait for load to finish
     remoteCmd = f"{docker} wait {jmeterContainerName}"
@@ -700,7 +741,7 @@ def runPhase(duration, numClients):
     return thr, elapsed, peakThr, errors
 
 
-def runBenchmarkOnce(jdk, jvmArgs, doMemAnalysis):
+def runBenchmarkOnce(jdk, jvmArgs, doMemAnalysis, runNumber=0):
     # must remove the logFile before starting the AppServer
     if os.path.exists(logFile):
         os.remove(logFile)
@@ -732,6 +773,13 @@ def runBenchmarkOnce(jdk, jvmArgs, doMemAnalysis):
     resetTrade()
 
     peakThroughput = 0
+    rssSampler = None
+    def startRssSampler(): # called right after load is applied for the first time
+        nonlocal rssSampler
+        if collectRssCurve and rssSampler is None:
+            rssSampler = RssSampler(childProcess.pid, rssCurveFile.format(run=runNumber))
+            rssSampler.start()
+
     for pulse in range(maxPulses):
         # Determine run characteristics
         if pulse >= numRepetitionsOneClient:
@@ -747,10 +795,14 @@ def runBenchmarkOnce(jdk, jvmArgs, doMemAnalysis):
             else:
                 logging.error("Failed to start JVM perf profiling because Java process has terminated")
 
-        thrResults[pulse], elapsed, peakThr, errors = runPhase(duration, cli)
+        thrResults[pulse], elapsed, peakThr, errors = runPhase(duration, cli, startRssSampler if pulse == 0 else None)
         if errors == 0:
             peakThroughput = max(peakThroughput, peakThr)
         logging.info("Throughput={thr}".format(thr=thrResults[pulse]))
+
+    # Stop RSS sampling just before the final readout
+    if rssSampler:
+        rssSampler.stop()
 
     # Collect RSS at end of run
     if childProcess.poll() is None: # Still running
@@ -797,7 +849,7 @@ def runBenchmarkIteratively(numIter, jdk, javaOpts):
         doMemAnalysis = memAnalysis and iter == numIter - 1
         if doMemAnalysis:
             javaOpts = javaOpts + extraArgsForMemAnalysis
-        thrList, peakThr, rss, peakRss, cpu, startupTime = runBenchmarkOnce(jdk, javaOpts, doMemAnalysis)
+        thrList, peakThr, rss, peakRss, cpu, startupTime = runBenchmarkOnce(jdk, javaOpts, doMemAnalysis, iter)
         lastThr = meanLastValues(thrList, numMeasurementTrials) # average for last N pulses
         print(f"Run {iter}: Thr={lastThr:6.1f} RSS={rss:6.1f} MB  PeakRSS={peakRss:6.1f} MB  CPU={cpu:4.1f} sec  Startup={startupTime:5.0f} PeakThr={peakThr:6.1f}".
               format(lastThr=lastThr, rss=rss, peakRss=peakRss, cpu=cpu, startupTime=startupTime, peakThr=peakThr), flush=True)
